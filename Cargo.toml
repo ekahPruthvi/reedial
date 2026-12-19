@@ -1,0 +1,36 @@
+[package]
+name = "reedial"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+calamine = "0.40.0"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "6"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+rust_xlsxwriter = "0.106.0"
+self_update = { version = "1.4", default-features = false, features = [
+    "ureq",
+    "native-tls",
+    "github",
+    "archive-tar",
+    "compression-tar-gz",
+    "archive-zip",
+    "compression-zip-deflate",
+] }
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
