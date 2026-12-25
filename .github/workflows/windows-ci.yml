@@ -1,0 +1,63 @@
+name: Windows CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v5
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build Release Binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package Binary
+        shell: pwsh
+        run: |
+          Compress-Archive -Path target/x86_64-pc-windows-msvc/release/reedial.exe -DestinationPath reedial-x86_64-pc-windows-msvc.zip
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build Installer
+        shell: pwsh
+        run: pwsh -ExecutionPolicy Bypass -File installer/build.ps1 -SkipBuild
+
+      - name: Check Archive for self_update
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $asset = 'reedial-x86_64-pc-windows-msvc.zip'
+          $zip = [System.IO.Compression.ZipFile]::OpenRead((Join-Path $PWD $asset))
+          $entries = $zip.Entries | ForEach-Object { $_.FullName }
+          $zip.Dispose()
+          $entries | Write-Host
+          if ($entries -notcontains 'reedial.exe') {
+            Write-Error 'reedial.exe is not at the root of the zip. self_update expects it at the root.'
+            exit 1
+          }
+          if (-not $asset.Contains('x86_64-pc-windows-msvc')) {
+            Write-Error 'Asset name does not contain the target triple. self_update cannot match it.'
+            exit 1
+          }
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reedial-x86_64-pc-windows-msvc
+          path: |
+            reedial-x86_64-pc-windows-msvc.zip
+            installer/Output/reedial-setup.exe
+
+  # The tag release workflow (.github/workflows/rust.yml) publishes the same
+  # asset name into GitHub Releases, where the app's "Check for updates"
+  # (self_update) downloads it.

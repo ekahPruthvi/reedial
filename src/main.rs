@@ -20,7 +20,7 @@ const APP_ID: &str = "org.scu.reedial";
 #[cfg_attr(not(windows), allow(dead_code))]
 const APP_GUID: u128 = 0x9b2f6c14_a7e3_4d8a_9c51_e2b7d4f08a63;
 /// GitHub repository that publishes releases for "Check for updates".
-const UPDATE_OWNER: &str = "scu";
+const UPDATE_OWNER: &str = "ekahPruthvi";
 const UPDATE_REPO: &str = "reedial";
 
 /// Folder in Documents that holds the India lead list, the CDR files and the masterlist.
@@ -30,6 +30,10 @@ const MASTERLIST_NAME: &str = "masterlist.xlsx";
 /// File name prefixes (without the date and ".xlsx") in the data folder.
 const INDIA_LIST_PREFIX: &str = "India Team lead list";
 const CDR_PREFIX: &str = "CDR";
+/// Redial rules text file in the data folder.
+const REDIAL_LOGIC_NAME: &str = "redial logic.txt";
+/// Prefix of today's call list file (without the date and ".xlsx").
+const CALL_TODAY_PREFIX: &str = "callstoday";
 /// Extra columns added at the end of masterlist.xlsx.
 const STATUS_NAME_HEADER: &str = "status name";
 const STATUS_FIRST_DATE_HEADER: &str = "status first date";
@@ -405,7 +409,277 @@ fn write_redial_list(today: NaiveDate) -> Result<PathBuf, String> {
     if changed {
         write_xlsx(&master_path, &rows)?;
     }
+
+    write_call_today(&dir, &rows, today, number_col, status_col, first_date_col)?;
     Ok(master_path)
+}
+
+/// One rule group in redial logic.txt, keyed by the status name in the heading.
+#[derive(Default)]
+struct Cadence {
+    /// Explicit days with a call action (Day N).
+    days: HashSet<i64>,
+    /// Repeating rules: every `step` days starting after `after`, up to `until`.
+    periodic: Vec<Periodic>,
+    /// When set, days 1..=cycle_len repeat as a loop.
+    cycle_len: Option<i64>,
+    /// No calls after this day number.
+    max_day: Option<i64>,
+    /// No calls after this many scheduled attempts (counted from day 1).
+    max_attempts: Option<i64>,
+    /// "Discontinue Calling" rules never produce a call.
+    stop: bool,
+}
+
+struct Periodic {
+    after: i64,
+    step: i64,
+    until: Option<i64>,
+}
+
+impl Cadence {
+    /// True when the day rules alone schedule a call on this day number.
+    fn scheduled(&self, day: i64) -> bool {
+        if day < 1 {
+            return false;
+        }
+        if let Some(len) = self.cycle_len {
+            if len <= 0 {
+                return false;
+            }
+            let effective = (day - 1).rem_euclid(len) + 1;
+            return self.days.contains(&effective);
+        }
+        if self.days.contains(&day) {
+            return true;
+        }
+        self.periodic.iter().any(|p| {
+            day > p.after
+                && p.step > 0
+                && (day - p.after) % p.step == 0
+                && p.until.is_none_or(|u| day <= u)
+        })
+    }
+
+    /// Number of scheduled call attempts from day 1 through `day`.
+    fn attempts_through(&self, day: i64) -> i64 {
+        let mut count = 0;
+        for d in 1..=day {
+            if self.scheduled(d) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Returns true when the cadence schedules a call on this day number.
+    fn calls_on(&self, day: i64) -> bool {
+        if self.stop || day < 1 {
+            return false;
+        }
+        if let Some(max) = self.max_day {
+            if day > max {
+                return false;
+            }
+        }
+        if !self.scheduled(day) {
+            return false;
+        }
+        if let Some(max) = self.max_attempts {
+            if self.attempts_through(day) > max {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Parses the rules of redial logic.txt into one cadence per status heading.
+fn parse_redial_logic(text: &str) -> HashMap<String, Cadence> {
+    let text = text.trim_start_matches('\u{feff}');
+    let mut map = HashMap::new();
+    let mut current: Option<String> = None;
+    let mut cadence = Cadence::default();
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("//") {
+            if let Some(name) = current.take() {
+                map.insert(name, std::mem::take(&mut cadence));
+            }
+            let title = line
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .trim_end_matches('-')
+                .trim();
+            current = Some(norm_header(title));
+            cadence = Cadence::default();
+            continue;
+        }
+        if current.is_some() {
+            apply_rule(&mut cadence, line);
+        }
+    }
+    if let Some(name) = current.take() {
+        map.insert(name, cadence);
+    }
+    map
+}
+
+fn apply_rule(cadence: &mut Cadence, line: &str) {
+    let lower = line.to_lowercase();
+    let l = lower.trim();
+    if l.contains("discontinue") {
+        cadence.stop = true;
+        return;
+    }
+    if l.starts_with("every") {
+        // Every <step> days after Day <after> - <action> [(For <until> Days)]
+        let action = l.split_once('-').map(|(_, a)| a).unwrap_or("");
+        if !is_call_action(action) {
+            return;
+        }
+        let nums = numbers_in(l);
+        let step = nums.first().copied().unwrap_or(0);
+        let after = nums.get(1).copied().unwrap_or(0);
+        let until = if l.contains("for ") && l.contains("days)") {
+            nums.get(2).copied()
+        } else {
+            None
+        };
+        cadence.periodic.push(Periodic { after, step, until });
+        return;
+    }
+    if l.starts_with("repeat") {
+        // Repeat Days 1 through 6 for 2nd cycle
+        if let Some((_, after_through)) = l.split_once("through") {
+            if let Some(len) = numbers_in(after_through).first().copied() {
+                cadence.cycle_len = Some(len);
+            }
+        }
+        return;
+    }
+    if l.starts_with("no calling") {
+        // No calling after 8 attempts or 120 days.
+        if let Some((_, after_or)) = l.split_once(" or ") {
+            if let Some(max) = numbers_in(after_or).first().copied() {
+                cadence.max_day = Some(max);
+            }
+        }
+        if l.contains("attempt") {
+            let before_or = l.split(" or ").next().unwrap_or(l);
+            if let Some(max) = numbers_in(before_or).first().copied() {
+                cadence.max_attempts = Some(max);
+            }
+        }
+        return;
+    }
+    if l.starts_with("after ") && l.contains("attempt") {
+        // After 20 attempts disposition as DC - Disconnected
+        if let Some(max) = numbers_in(l).first().copied() {
+            cadence.max_attempts = Some(max);
+        }
+        return;
+    }
+    if l.starts_with("day") {
+        // Day <n>: <action>
+        let Some((head, action)) = l.split_once(':') else {
+            return;
+        };
+        let Some(day) = numbers_in(head).first().copied() else {
+            return;
+        };
+        if is_call_action(action) {
+            cadence.days.insert(day);
+        }
+    }
+}
+
+/// True when a rule action schedules a call.
+fn is_call_action(action: &str) -> bool {
+    let a = action.to_lowercase();
+    if a.contains("discontinue") || a.contains("transfer") {
+        return false;
+    }
+    a.contains("call") || a.contains("final attempt")
+}
+
+/// Returns all digit runs in the text as numbers, in order.
+fn numbers_in(text: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            if let Ok(n) = cur.parse() {
+                out.push(n);
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        if let Ok(n) = cur.parse() {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// Writes callstoday-<date>.xlsx with the rows that need a call today.
+/// Columns are copied from the masterlist up to and including "Sale Date".
+fn write_call_today(
+    dir: &Path,
+    rows: &[Vec<String>],
+    today: NaiveDate,
+    number_col: usize,
+    status_col: usize,
+    first_date_col: usize,
+) -> Result<(), String> {
+    let logic_path = dir.join(REDIAL_LOGIC_NAME);
+    let text = fs::read_to_string(&logic_path)
+        .map_err(|e| format!("cannot read {}: {e}", logic_path.display()))?;
+    let cadences = parse_redial_logic(&text);
+
+    let sale_col = rows[0]
+        .iter()
+        .position(|h| norm_header(h) == "sale date")
+        .ok_or_else(|| "Sale Date column not found in masterlist".to_string())?;
+    let keep = sale_col + 1;
+
+    let mut out: Vec<Vec<String>> = Vec::new();
+    out.push(rows[0][..keep].to_vec());
+
+    for row in rows.iter().skip(1) {
+        let status = row.get(status_col).map(String::as_str).unwrap_or("").trim();
+        let first_date = row.get(first_date_col).map(String::as_str).unwrap_or("").trim();
+        if status.is_empty() || first_date.is_empty() {
+            continue;
+        }
+        if norm_phone(row.get(number_col).map(String::as_str).unwrap_or("")).is_empty() {
+            continue;
+        }
+        let Some(day0) = parse_flexible_date(first_date) else {
+            continue;
+        };
+        let Some(cadence) = cadences.get(&norm_header(status)) else {
+            continue;
+        };
+        let day = (today - day0).num_days();
+        if cadence.calls_on(day) {
+            out.push(row[..keep].to_vec());
+        }
+    }
+
+    let path = dir.join(format!(
+        "{}-{}.xlsx",
+        CALL_TODAY_PREFIX,
+        today.format("%d-%m-%Y")
+    ));
+    write_xlsx(&path, &out)
 }
 
 /// Reads today's India Team lead list file and its today's-date sheet.
@@ -767,6 +1041,7 @@ fn update_detail() -> String {
         .repo_owner(UPDATE_OWNER)
         .repo_name(UPDATE_REPO)
         .bin_name("reedial")
+        .target(self_update::get_target())
         .current_version(env!("CARGO_PKG_VERSION"))
         .show_output(false)
         .show_download_progress(false)

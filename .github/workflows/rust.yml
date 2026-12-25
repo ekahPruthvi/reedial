@@ -7,25 +7,77 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
     steps:
       - name: Checkout Code
         uses: actions/checkout@v5
 
-      - name: Build Rust Binary in Arch Docker
-        run: |
-          docker run --rm -v $(pwd):/workspace -w /workspace archlinux:latest bash -c "
-            pacman -Syu --noconfirm base-devel rust gtk4 gtk4-layer-shell pkgconf alsa-lib pulseaudio
-            cargo build --release
-          "
+      - name: Install Linux Build Dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
 
-      - name: Compress Binary
-        run: |
-          tar -czvf reedial-x86_64.tar.gz -C target/release/ reedial
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build Release Binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Binary (Linux)
+        if: matrix.archive == 'tar.gz'
+        run: tar -czf reedial-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release reedial
+
+      - name: Package Binary (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: Compress-Archive -Path target/${{ matrix.target }}/release/reedial.exe -DestinationPath reedial-${{ matrix.target }}.zip
+
+      - name: Install Inno Setup
+        if: runner.os == 'Windows'
+        run: choco install innosetup -y --no-progress
+
+      - name: Build Windows Installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -ExecutionPolicy Bypass -File installer/build.ps1 -SkipBuild
+
+      - name: Upload Release Asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: reedial-${{ matrix.target }}
+          path: reedial-${{ matrix.target }}.${{ matrix.archive }}
+
+      - name: Upload Windows Installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reedial-windows-installer
+          path: installer/Output/reedial-setup.exe
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Release Assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: reedial-x86_64.tar.gz
+          files: dist/*
